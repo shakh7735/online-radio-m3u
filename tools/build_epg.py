@@ -3,8 +3,15 @@
 Основной источник (epg.one) берётся по tvg-id плейлиста. Каналу, у которого в нём программы
 нет или она кончилась, программа подставляется из запасного источника по явной таблице
 epg/sources.json — не угадыванием по названию: одно имя носят разные каналы (H2 в гидах — это
-и армянский H2, и History 2). Из двух источников берётся тот, у которого программа на сейчас
-есть и длиннее вперёд.
+и армянский H2, и History 2). Из источников берётся тот, у которого программа на сейчас есть и
+длиннее вперёд.
+
+Если основной источник перестал обновлять канал, которого нет в таблице, сборка ищет в запасных
+источниках канал с той же сеткой: те же передачи в то же время (±5 минут) за последние трое суток.
+Находка пишется в лог с пометкой «авто» — её стоит перенести в таблицу, пока сетки перекрываются.
+
+Прошлое, которого нет в свежих источниках (запасные дают сутки назад, основной мог замолчать),
+берётся из прошлого собранного гида — так архив не теряет неделю записи.
 
 На выходе — XMLTV с id каналов, равными tvg-id плейлиста: приложения и вьювер берут его как
 обычный гид. Окно — неделя назад (вся глубина записи) и всё, что есть вперёд.
@@ -75,13 +82,15 @@ def parse_time(value):
     return (d - sign * dt.timedelta(hours=int(zone[1:3]), minutes=int(zone[3:5]))).replace(tzinfo=dt.timezone.utc)
 
 
-def read_guide(path, wanted):
-    """Программа и иконки только нужных каналов: {id: {"icon": …, "programmes": [(start, stop, title, desc)]}}."""
-    data = {cid: {"icon": "", "programmes": []} for cid in wanted}
+def read_guide(path, wanted=None):
+    """Программа и иконки каналов (wanted=None — всех): {id: {"icon": …, "programmes": [(start, stop, title, desc)]}}."""
+    data = {cid: {"icon": "", "programmes": []} for cid in wanted or ()}
     with gzip.open(path, "rb") as raw:
         for _, el in ET.iterparse(raw, events=("end",)):
             if el.tag == "programme":
                 cid = el.get("channel")
+                if wanted is None:
+                    data.setdefault(cid, {"icon": "", "programmes": []})
                 if cid in data:
                     try:
                         start, stop = parse_time(el.get("start")), parse_time(el.get("stop"))
@@ -95,6 +104,8 @@ def read_guide(path, wanted):
             elif el.tag == "channel":
                 cid = el.get("id")
                 icon = el.find("icon")
+                if wanted is None:
+                    data.setdefault(cid, {"icon": "", "programmes": []})
                 if cid in data and icon is not None and not data[cid]["icon"]:
                     data[cid]["icon"] = icon.get("src") or ""
                 el.clear()
@@ -128,6 +139,68 @@ def borrow_descs(programmes, donors):
     return [(s, e, t, d or descs.get(title_key(t), "")) for s, e, t, d in programmes]
 
 
+def slot(start):
+    return int(start.timestamp()) // 300
+
+
+class Matcher:
+    """Поиск в запасных гидах канала с той же сеткой, что у канала основного гида."""
+    RECENT = dt.timedelta(hours=72)
+
+    def __init__(self, guides):
+        self.guides = guides
+        self.index = {}
+        for src, guide in guides.items():
+            for cid, entry in guide.items():
+                for start, _, title, _ in entry["programmes"]:
+                    key = title_key(title)
+                    if key:
+                        self.index.setdefault((slot(start), key), set()).add((src, cid))
+
+    def agreement(self, programmes, other):
+        """(совпало, сравнимо): передачи programmes, которые есть в other в то же время под тем же названием."""
+        if not programmes or not other:
+            return 0, 0
+        keys = {(slot(s), title_key(t)) for s, _, t, _ in other}
+        lo, hi = other[0][0], other[-1][0]
+        sel = [(s, title_key(t)) for s, _, t, _ in programmes if lo <= s <= hi and s >= NOW - self.RECENT]
+        hits = sum(1 for s, k in sel if any((slot(s) + d, k) in keys for d in (-1, 0, 1)))
+        return hits, len(sel)
+
+    def find(self, programmes):
+        """Лучший (источник, id) с совпадением не меньше 80% и хотя бы двумя передачами, или None."""
+        votes = {}
+        for s, _, t, _ in programmes:
+            if s < NOW - self.RECENT:
+                continue
+            found = set()
+            for d in (-1, 0, 1):
+                found |= self.index.get((slot(s) + d, title_key(t)), set())
+            for cand in found:
+                votes[cand] = votes.get(cand, 0) + 1
+        best = None
+        for cand, _ in sorted(votes.items(), key=lambda kv: -kv[1])[:5]:
+            src, cid = cand
+            alt = self.guides[src][cid]["programmes"]
+            hits, total = self.agreement(programmes, alt)
+            if hits >= 2 and hits >= 0.8 * total:
+                rank = (coverage(alt), hits / total, hits)
+                if best is None or rank > best[0]:
+                    best = (rank, cand)
+        return best and best[1]
+
+
+def splice(newer, older):
+    """Программа newer, а до её начала — передачи older (последняя обрезается по стыку)."""
+    if not older:
+        return newer
+    if not newer:
+        return older
+    cut = newer[0][0]
+    head = [(s, min(e, cut), t, d) for s, e, t, d in older if s < cut]
+    return head + newer
+
+
 def fmt(t):
     return t.strftime("%Y%m%d%H%M%S +0000")
 
@@ -137,30 +210,52 @@ def main():
     fallback = CONFIG["fallback"]
     desc_from = CONFIG.get("descriptions", {})
     wanted = {CONFIG["primary"]: set(channels)}
-    for tvg, (src, sid) in fallback.items():
-        wanted.setdefault(src, set()).add(sid)
     for donors in desc_from.values():
         wanted[CONFIG["primary"]].update(donors)
 
     guides = {}
-    for src, ids in wanted.items():
+    for src, url in CONFIG["sources"].items():
         print(f"{src}: качаю…", flush=True)
-        guides[src] = read_guide(download(src, CONFIG["sources"][src]), ids)
+        # запасные читаются целиком: в них ищется канал с той же сеткой
+        guides[src] = read_guide(download(src, url), wanted.get(src))
+    previous = {}
+    if CONFIG.get("previous"):
+        try:
+            previous = read_guide(download("previous", CONFIG["previous"]), set(channels))
+        except (subprocess.CalledProcessError, OSError, ET.ParseError, EOFError) as err:
+            print(f"прошлый гид не взят: {err}")
+    matcher = Matcher({src: g for src, g in guides.items() if src != CONFIG["primary"]})
+    empty = {"icon": "", "programmes": []}
 
     chosen = {}
     report = []
     for tvg in channels:
-        primary = guides[CONFIG["primary"]].get(tvg, {"icon": "", "programmes": []})
+        primary = guides[CONFIG["primary"]].get(tvg, empty)
         best, label = primary, CONFIG["primary"]
         on_air, until = coverage(primary["programmes"])
-        if tvg in fallback and not (on_air and until >= NOW + ENOUGH_AHEAD):
-            src, sid = fallback[tvg]
-            alt = guides[src][sid]
-            alt_on_air, alt_until = coverage(alt["programmes"])
-            if (alt_on_air, alt_until) > (on_air, until):
-                best, label = alt, f"{src}:{sid}"
-                if not best["icon"]:
-                    best["icon"] = primary["icon"]
+        if not (on_air and until >= NOW + ENOUGH_AHEAD):
+            def take(src, sid, mark=""):
+                nonlocal best, label
+                alt = guides[src].get(sid, empty)
+                if coverage(alt["programmes"]) > coverage(best["programmes"]):
+                    best, label = dict(alt), f"{src}:{sid}{mark}"
+                    if not best["icon"]:
+                        best["icon"] = primary["icon"]
+
+            if tvg in fallback:
+                take(*fallback[tvg])
+            on, till = coverage(best["programmes"])
+            if not (on and till >= NOW + ENOUGH_AHEAD):
+                # таблица проверена по эфиру, автопоиск — только когда её не хватило
+                auto = matcher.find(primary["programmes"])
+                if auto:
+                    take(*auto, " авто")
+            if best is not primary:
+                # прошлое основного гида — только если его сетка та же, что у замены
+                hits, total = matcher.agreement(primary["programmes"], best["programmes"])
+                if hits >= 2 and hits >= 0.8 * total:
+                    best["programmes"] = splice(best["programmes"], primary["programmes"])
+        best = {**best, "programmes": splice(best["programmes"], previous.get(tvg, empty)["programmes"])}
         if tvg in desc_from:
             donors = [guides[CONFIG["primary"]][d] for d in desc_from[tvg]]
             best = {**best, "programmes": borrow_descs(best["programmes"], donors)}
